@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Speech Command Recognition (MFCC + Bi-LSTM)</title>
+    <style>
+        body { font-family: 'Segoe UI', sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 30px; }
+        .container { max-width: 900px; margin: auto; }
+        h1 { text-align: center; color: #38bdf8; margin-bottom: 5px; }
+        p.subtitle { text-align: center; color: #94a3b8; margin-bottom: 30px; }
+        .card { background: #1e293b; padding: 25px; border-radius: 12px; margin-bottom: 25px; box-shadow: 0 4px 15px rgba(0,0,0,0.3); }
+        .commands { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; margin-bottom: 20px; }
+        .badge { background: #334155; color: #38bdf8; padding: 6px 14px; border-radius: 20px; font-weight: bold; text-transform: uppercase; font-size: 13px; }
+        .controls { display: flex; gap: 20px; justify-content: center; flex-wrap: wrap; align-items: center; }
+        button, input[type="file"] { padding: 12px 20px; border-radius: 8px; border: none; font-size: 15px; cursor: pointer; font-weight: 600; }
+        #recordBtn { background: #ef4444; color: white; }
+        #recordBtn.recording { background: #22c55e; animation: pulse 1s infinite; }
+        #uploadBtn { background: #38bdf8; color: #0f172a; }
+        @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.6; } 100% { opacity: 1; } }
+        .result-box { text-align: center; margin-top: 25px; display: none; }
+        .pred-word { font-size: 48px; font-weight: 800; color: #22c55e; letter-spacing: 2px; }
+        .conf-text { color: #cbd5e1; font-size: 18px; margin-bottom: 15px; }
+        .graphs { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+        .graphs img { width: 100%; border-radius: 8px; background: white; }
+        @media(max-width: 700px) { .graphs { grid-template-columns: 1fr; } }
+    </style>
+</head>
+<body>
+<div class="container">
+    <h1>Speech Command Recognition</h1>
+    <p class="subtitle">Sequential MFCC Feature Extraction + Bidirectional LSTM (RNN) | Speaker-Independent Evaluation</p>
+
+    <div class="card">
+        <div style="text-align:center; margin-bottom:10px; color:#94a3b8;">Supported Spoken Commands:</div>
+        <div class="commands">
+            {% for cmd in commands %}
+                <span class="badge">{{ cmd }}</span>
+            {% endfor %}
+        </div>
+
+        <div class="controls">
+            <button id="recordBtn">🎤 Record 1s Command (Mic)</button>
+            <div>
+                <input type="file" id="audioFile" accept=".wav" style="background:#334155; color:white;">
+                <button id="uploadBtn" onclick="uploadAudio()">Predict File</button>
+            </div>
+        </div>
+
+        <div id="status" style="text-align:center; margin-top:15px; color:#fbbf24;"></div>
+
+        <div class="result-box" id="resultBox">
+            <div style="color:#94a3b8; font-size:14px;">RECOGNIZED COMMAND</div>
+            <div class="pred-word" id="predWord">--</div>
+            <div class="conf-text" id="confText">Confidence: --%</div>
+        </div>
+    </div>
+
+    <div class="card">
+        <h3 style="margin-top:0; color:#38bdf8;">Model Evaluation Across Unseen Speakers (88% Accuracy)</h3>
+        <div class="graphs">
+            <img src="/static/confusion_matrix.png" alt="Confusion Matrix">
+            <img src="/static/training_history.png" alt="Training History">
+        </div>
+    </div>
+</div>
+
+<script>
+async function sendBlob(blob, filename="mic_command.wav") {
+    const status = document.getElementById("status");
+    status.innerText = "Extracting MFCCs & running RNN inference...";
+    const formData = new FormData();
+    formData.append("audio", blob, filename);
+
+    const res = await fetch("/predict", { method: "POST", body: formData });
+    const data = await res.json();
+
+    if (data.error) {
+        status.innerText = "Error: " + data.error;
+    } else {
+        status.innerText = "";
+        document.getElementById("resultBox").style.display = "block";
+        document.getElementById("predWord").innerText = data.command;
+        document.getElementById("confText").innerText = `Confidence: ${data.confidence}%`;
+    }
+}
+
+function uploadAudio() {
+    const fileInput = document.getElementById("audioFile");
+    if (!fileInput.files.length) return alert("Please select a .wav file first!");
+    sendBlob(fileInput.files[0], fileInput.files[0].name);
+}
+
+const recordBtn = document.getElementById("recordBtn");
+recordBtn.onclick = async () => {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+    const source = audioCtx.createMediaStreamSource(stream);
+    const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+    let chunks = [];
+
+    recordBtn.classList.add("recording");
+    recordBtn.innerText = "🔴 Listening (Speak now)...";
+    document.getElementById("status").innerText = "Speak one command clearly (e.g., YES, NO, STOP, GO)...";
+
+    processor.onaudioprocess = (e) => chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+    source.connect(processor);
+    processor.connect(audioCtx.destination);
+
+    setTimeout(() => {
+        processor.disconnect();
+        source.disconnect();
+        stream.getTracks().forEach(t => t.stop());
+        recordBtn.classList.remove("recording");
+        recordBtn.innerText = "🎤 Record 1s Command (Mic)";
+
+        const wavBlob = encodeWAV(chunks, 16000);
+        sendBlob(wavBlob);
+    }, 1300);
+};
+
+function encodeWAV(chunks, sampleRate) {
+    let length = chunks.reduce((acc, c) => acc + c.length, 0);
+    let samples = new Float32Array(length);
+    let offset = 0;
+    for (let c of chunks) { samples.set(c, offset); offset += c.length; }
+
+    let buffer = new ArrayBuffer(44 + samples.length * 2);
+    let view = new DataView(buffer);
+    const writeStr = (off, str) => { for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i)); };
+
+    writeStr(0, 'RIFF'); view.setUint32(4, 36 + samples.length * 2, true);
+    writeStr(8, 'WAVE'); writeStr(12, 'fmt '); view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+    view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+    writeStr(36, 'data'); view.setUint32(40, samples.length * 2, true);
+
+    let idx = 44;
+    for (let i = 0; i < samples.length; i++, idx += 2) {
+        let s = Math.max(-1, Math.min(1, samples[i]));
+        view.setInt16(idx, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+    }
+    return new Blob([view], { type: 'audio/wav' });
+}
+</script>
+</body>
+</html>
